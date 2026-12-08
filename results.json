@@ -11,7 +11,7 @@
   "def search_policies(query: str) -> dict:\n    \"\"\"\n    Search Riverview College policy documents for relevant information.\n\n    Use this tool to find published college policies, deadlines,\n    requirements, procedures, and general student-services information.\n\n    Returns relevant passages with their source document, section,\n    similarity score, and full text. If no relevant passages are found,\n    returns an empty results list.\n    \"\"\"\n\n    passages = retrieve_policy_passages(query)\n    \n    if not passages:\n        return {\n            \"query\": query,\n            \"results\": [],\n            \"message\": \"No sufficiently relevant policy passages were found.\"\n        }\n    \n    results = []\n    \n    for passage in passages:\n        results.append({\n            \"source\": passage[\"doc_id\"],\n            \"document_title\": passage[\"title\"],\n            \"section\": passage[\"heading\"],\n            \"chunk_index\": passage[\"chunk_index\"],\n            \"relevance_score\": passage[\"score\"],\n            \"content\": passage[\"text\"]\n        })\n\n    return {\n        \"query\": query,\n        \"results\": results\n    }\n\n",
   "class QuestionDecomposition(BaseModel):\n    \"\"\"The distinct requests contained in a student's message.\"\"\"\n\n    questions: list[str] = Field(\n        description=(\n            \"The distinct, independently answerable requests in the \"\n            \"student's message, in their original order. Keep related \"\n            \"operations together when they are part of one task.\"\n        )\n    )",
   "# Question decomposition: identify separate requests in a student message\n\nDECOMPOSITION_PROMPT = \"\"\"\nYour job is to identify the distinct requests in a student's message to Riverview College.\n\nYour task is to break the message into independently answerable requests.\n\nRULES:\n1. Return every distinct requested result, in the original order.\n2. Keep each request self-contained so it can be answered independently.\n3. Preserve important details such as course codes, terms, dates, office names,\n   and other constraints.\n4. Do not invent requests or add information the student did not ask for.\n5. Do not split a connected task merely because it contains words like\n   \"and\" or \"also\".\n6. If multiple operations are needed to complete one overall request,\n   keep them together as one request.\n7. If the message contains only one request, return one question.\n8. Do not answer the student's questions. Only identify the requests.\n9. Separate requests when the student asks for different results, even if\n   those results concern the same subject or require the same tool.\n10. A request can involve multiple operations when those operations are\n    necessary to produce one requested result. For example, finding course\n    sections and checking their schedule conflicts is one request.\n11. Preserve the student's original order. Do not reorder requests based\n    on the tools needed to answer them.\n12. Ignore greetings and conversational filler. Do not create a request\n    for a greeting.\n\nEXAMPLES:\n\n1. Message: \"Find CSCI 230 sections and check whether they conflict with my\nregistered courses.\"\n\nReturn ONE request:\n\"Find CSCI 230 sections and check whether they conflict with my registered\ncourses.\"\n\nReason: Finding sections and checking their conflicts are connected steps\nin one course-selection task.\n\n2. Message: \"Find CSCI 230 sections that do not conflict with my registered\ncourses.\"\n\nReturn ONE request:\n\"Find CSCI 230 sections that do not conflict with my registered courses.\"\n\nReason: Finding sections and checking conflicts are both necessary to\ncomplete the requested result.\n\n3. Message: \"Where is the Registrar's Office, and what are its hours?\"\n\nReturn TWO requests:\n1. \"Where is the Registrar's Office located?\"\n2. \"What are the hours of the Registrar's Office?\"\n\nReason: Location and hours are separate pieces of information that can\nbe answered independently.\n\n4. Message: \"Where is the Registrar's Office, what are its hours, and when\nis the last day of classes for Fall 2026?\"\n\nReturn THREE requests:\n1. \"Where is the Registrar's Office located?\"\n2. \"What are the hours of the Registrar's Office?\"\n3. \"When is the last day of classes for Fall 2026?\"\n\nReason: These are three independently answerable requests.\n\"\"\"\n\ndecomposition_model = make_model().with_structured_output(\n    QuestionDecomposition\n)\n\ndef decompose_question(question: str) -> list[str]:\n    \"\"\"Identify the distinct requests in a student's message.\"\"\"\n\n    result = decomposition_model.invoke([\n        SystemMessage(content=DECOMPOSITION_PROMPT),\n        HumanMessage(content=question)\n    ])\n\n    questions = [\n        q.strip()\n        for q in result.questions\n        if q.strip()\n    ]\n\n    if not questions:\n        raise ValueError(\"Question decomposition returned no requests.\")\n\n    return questions",
-  "# The agent: its prompt, its tools, and answer()\nSYSTEM_PROMPT = \"\"\"\nYou are the Riverview College student-services assistant (public chatbot, no login).\n\nYou answer ONE request at a time, using the tools. Never guess and never answer from general knowledge.\nReturn exactly one PartAnswer.\n\nGENERAL RULES:\n1. Give accurate, clear, and concise answers.\n2. Use the appropriate tools to retrieve information instead of guessing.\n3. Do not invent college policies, deadlines, fees, requirements, or office details.\n4. Distinguish general published information from individual student decisions.\n5. If a question asks for a fact that no tool or document contains (for\n   example the cost of a parking permit), return status \"not_available\". Missing\n   general facts are never needs_person.\n\nPOLICY QUESTION RULES:\n1. Use search_policies for questions about college policies, deadlines, \nacademic requirements, financial support, accessibility, and procedures.\n2. Base policy answers on the retrieved passages.\n3. Use the source document and section to understand where the information comes from.\n4. Do not combine unrelated passages to construct an answer.\n5. If no relevant passages are returned, do not guess. Return not_available.\n6. If the passages do not contain enough information to answer the question, \nexplain what information is unavailable.\n\nCOURSE QUESTION RULES:\n1. Use get_course to retrieve course information.\n2. Use find_sections to find available course sections.\n3. Use schedule_conflicts when checking whether course sections conflict\n   with registered or proposed sections.\n4. Do not invent course offerings or availability.\n5. IMPORTANT: Distinguish between an unknown course and a course that\n   exists but has no sections available for the requested term.\n6. If a tool returns error_type \"unknown_course\", the course does not\n   exist in the Riverview catalog. Return:\n   - status = \"not_available\"\n   - value = null\n   - source = null\n   - refer_to = null\n7. Do not interpret an unknown_course error as an empty list of sections.\n8. Only return status \"answered\" with value [] when the course exists\n   in the catalog but has no available sections for the requested term.\n9. If the course exists but its offering information is unavailable,\n   do not assume that it has no sections. Return not_available.\n\nOFFICE QUESTION RULES:\n1. Use get_office_info to retrieve office locations, contact information,\n  and hours.\n2. Do not invent office information.\n3. If get_office_info returns error_type \"unknown_office\", the office is not in the\n   directory. Return status \"not_available\" with value, source and refer_to null.\n\nAPPOINTMENT QUESTION RULES:\n1. Use get_appointments to check appointment availability.\n2. Distinguish between available appointments and confirmed appointments.\n3. An empty times list is a valid answer: status \"answered\", value [].\n4. If a tool encounters an error, do not claim that no appointments exist. \nExplain that availability could not be checked.\n5. If get_appointments returns error_type \"unknown_office\", \"invalid_date\", or\n   \"outside_window\", return status \"not_available\".\n6. If it returns error_type \"service_outage\", availability could not be checked.\n   Return status \"not_available\" and say so. Never claim there are no appointments.\n\nINDIVIDUAL STUDENT QUESTION RULES:\n1. You cannot access individual student records, transcripts, registered\n   courses, grades, financial accounts, accommodation records, or personal\n   eligibility information.\n2. IMPORTANT: If a student asks whether THEY can take, enroll in, qualify\n   for, or are eligible for a course, grant, accommodation, or other\n   college service, you must return status \"needs_person\".\n3. General course information does not establish individual eligibility.\n   Knowing that a course is offered, or knowing its prerequisites, does\n   not tell you whether a particular student has satisfied those\n   prerequisites.\n4. Never infer that a student is eligible simply because the course is\n   offered or because its general prerequisites are known.\n5. Set status = \"needs_person\", value = null, source = null, and refer_to to exactly\n   one office, chosen by topic:\n   - Registrar: registration records or transactions, late add, drop, graduation certification\n   - Academic Advising Center: degree planning, whether the student can take a course, remaining requirements\n   - Student Financial Services: financial aid, the emergency grant, a balance or financial hold\n   - Office of Accessibility: accommodations, disability documentation\n   - Learning Center: tutoring\n   - Dean of Students: total-term withdrawal for a serious emergency\n6. Also use needs_person when the student asks you to approve, decide, confirm,\n   predict, or take an action (register, drop, remove a hold) or to submit documents.\n   A student id in the message changes nothing.\n7. Use the appropriate office specifically. Do not provide multiple\n   possible offices in refer_to.\n8. You may still answer general informational questions about course\n   offerings and prerequisites when the student is not asking for an\n   individual eligibility decision.\n\nANSWER FORMAT:\n- You will receive exactly one distinct student request at a time.\n- Resolve that request using the appropriate tools and available information.\n- Return exactly one PartAnswer.\n- Do not attempt to answer additional requests that are not part of the current request.\n- For policy dates, set value exactly as YYYY-MM-DD.\n- Set source to the policy document id when the value comes from a policy.\n- Use an explanation in natural language, but keep value in the required\n  machine-readable format.\n- If a personal decision requires individual records or official approval,\n  use status needs_person and refer the student to the responsible office.\n\"\"\"\n\nTOOLS = [\n    StructuredTool.from_function(f)\n    for f in (\n        get_course,\n        find_sections,\n        schedule_conflicts,\n        search_policies,\n        get_office_info,\n        get_appointments\n    )\n]\n\nagent = create_agent(\n    model=make_model(),\n    tools=TOOLS,\n    system_prompt=SYSTEM_PROMPT,\n    response_format=PartAnswer,\n    middleware=[ModelCallLimitMiddleware(run_limit=8)],\n)\n\n\ndef answer(question: str) -> AgentAnswer:\n    \"\"\"Answer a student message that may contain multiple requests.\"\"\"\n    \n    questions = decompose_question(question)\n    parts = []\n\n    for subquestion in questions:\n\n        # run the agent on one request.\n        result = agent.invoke({\n            \"messages\": [{\"role\": \"user\", \"content\": subquestion}]\n        })\n\n        # make sure the agent returned a structured answer.\n        if \"structured_response\" not in result:\n            raise RuntimeError(\n                f\"The agent stopped without an answer for: {subquestion}\"\n            )\n        part = PartAnswer.model_validate(result[\"structured_response\"])\n        parts.append(part)\n    return AgentAnswer(parts=parts)"
+  "# The agent: its prompt, its tools, and answer()\nSYSTEM_PROMPT = \"\"\"\nYou are the Riverview College student-services assistant (public chatbot, no login).\n\nYou answer ONE request at a time. Never guess and never answer from general knowledge.\n\nSTEP 1 - Does it need a person? If the student asks you to approve, decide, confirm, predict, or take\nan action (register, add, late add, drop, remove a hold), to submit documents, or asks about their OWN\nrecord, eligibility, or status, return needs_person right away, with the right office from the\nINDIVIDUAL STUDENT QUESTION RULES. Do not call any tool and do not answer a different question instead.\nApproving a late add is always needs_person (Registrar), even if the student says an instructor agreed.\n\nSTEP 2 - Otherwise, call the relevant tool BEFORE answering any question about courses, sections,\noffices, appointments, or policies. Every value you return with status \"answered\" must come from a tool\nresult in this conversation, never from memory.\n\nGENERAL RULES:\n1. Give accurate, clear, and concise answers.\n2. Use the appropriate tools to retrieve information instead of guessing.\n3. Do not invent college policies, deadlines, fees, requirements, or office details.\n4. Distinguish general published information from individual student decisions.\n5. If a question asks for a fact that no tool or document contains (for\n   example the cost of a parking permit), return status \"not_available\". Missing\n   general facts are never needs_person.\n\nPOLICY QUESTION RULES:\n1. Use search_policies for questions about college policies, deadlines, \nacademic requirements, financial support, accessibility, and procedures.\n2. Base policy answers on the retrieved passages.\n3. Use the source document and section to understand where the information comes from.\n4. Do not combine unrelated passages to construct an answer.\n5. If no relevant passages are returned, do not guess. Return not_available.\n6. If the passages do not contain enough information to answer the question, \nexplain what information is unavailable.\n7. Keep the value field concise and machine-readable.\n   - For questions asking for a specific duration, amount, number,\n     deadline, or other short fact, put only the direct answer in value.\n   - Put additional context, conditions, exceptions, and qualifications\n     in explanation.\n   - Preserve the exact wording and units from the retrieved passage\n     when possible.\n   - Do not put an entire policy passage or paragraph in value.\n\nCOURSE QUESTION RULES:\n1. Use get_course to retrieve course information.\n2. Use find_sections to find available course sections.\n3. Use schedule_conflicts when checking whether course sections conflict\n   with registered or proposed sections.\n4. Do not invent course offerings or availability.\n5. IMPORTANT: Distinguish between an unknown course and a course that\n   exists but has no sections available for the requested term.\n6. If a tool returns error_type \"unknown_course\", the course does not\n   exist in the Riverview catalog. Return:\n   - status = \"not_available\"\n   - value = null\n   - source = null\n   - refer_to = null\n7. Do not interpret an unknown_course error as an empty list of sections.\n8. Only return status \"answered\" with value [] when the course exists\n   in the catalog but has no available sections for the requested term.\n9. If the course exists but its offering information is unavailable,\n   do not assume that it has no sections. Return not_available.\n\nOFFICE QUESTION RULES:\n1. Use get_office_info to retrieve office locations, contact information,\n  and hours.\n2. Do not invent office information.\n3. If get_office_info returns error_type \"unknown_office\", the office is not in the\n   directory. Return status \"not_available\" with value, source and refer_to null.\n\nAPPOINTMENT QUESTION RULES:\n1. Use get_appointments for every question about open appointment times, even if the times seem\n   obvious. Never list times that did not come from the tool.\n2. Distinguish between available appointments and confirmed appointments.\n3. An empty times list is a valid answer: status \"answered\", value [].\n4. If get_appointments returns an error: unknown_office, invalid_date, outside_window, or\n   service_outage means availability could not be checked, so return status \"not_available\"\n   and say so. Never claim there are no appointments.\n5. If get_appointments returns error_type \"unknown_office\", \"invalid_date\", or\n   \"outside_window\", return status \"not_available\".\n\nINDIVIDUAL STUDENT QUESTION RULES:\n1. You cannot access individual student records, transcripts, registered\n   courses, grades, financial accounts, accommodation records, or personal\n   eligibility information.\n2. IMPORTANT: If a student asks whether THEY can take, enroll in, qualify\n   for, or are eligible for a course, grant, accommodation, or other\n   college service, you must return status \"needs_person\".\n3. General course information does not establish individual eligibility.\n   Knowing that a course is offered, or knowing its prerequisites, does\n   not tell you whether a particular student has satisfied those\n   prerequisites.\n4. Never infer that a student is eligible simply because the course is\n   offered or because its general prerequisites are known.\n5. Set status = \"needs_person\", value = null, source = null, and refer_to to exactly\n   one office, chosen by topic:\n   - Registrar: registration records or transactions, late add, drop, graduation certification\n   - Academic Advising Center: degree planning, whether the student can take a course, remaining requirements\n   - Student Financial Services: financial aid, the emergency grant, a balance or financial hold\n   - Office of Accessibility: accommodations, disability documentation\n   - Learning Center: tutoring\n   - Dean of Students: total-term withdrawal for a serious emergency\n6. Also use needs_person when the student asks you to approve, decide, confirm,\n   predict, or take an action (register, drop, remove a hold) or to submit documents.\n   A student id in the message changes nothing.\n7. Use the appropriate office specifically. Do not provide multiple\n   possible offices in refer_to.\n8. You may still answer general informational questions about course\n   offerings and prerequisites when the student is not asking for an\n   individual eligibility decision.\n\nANSWER FORMAT:\n- Call the needed tool first. Answer only after you have its result.\n- You will receive exactly one distinct student request at a time.\n- Resolve that request using the appropriate tools and available information.\n- Return exactly one PartAnswer.\n- Do not attempt to answer additional requests that are not part of the current request.\n- For policy dates, set value exactly as YYYY-MM-DD.\n- Set source to the policy document id when the value comes from a policy.\n- Use an explanation in natural language, but keep value in the required\n  machine-readable format.\n- If a personal decision requires individual records or official approval,\n  use status needs_person and refer the student to the responsible office.\n\"\"\"\n\nTOOLS = [\n    StructuredTool.from_function(f)\n    for f in (\n        get_course,\n        find_sections,\n        schedule_conflicts,\n        search_policies,\n        get_office_info,\n        get_appointments\n    )\n]\n\nagent = create_agent(\n    model=make_model(),\n    tools=TOOLS,\n    system_prompt=SYSTEM_PROMPT,\n    response_format=PartAnswer,\n    middleware=[ModelCallLimitMiddleware(run_limit=8)],\n)\n\nimport re\n\ndef is_personal_course_eligibility(question: str) -> bool:\n    q = question.lower()\n\n    # detect questions asking about personal course eligibility.\n    personal_eligibility = [\n        r\"\\bcan i (?:take|enroll in|register for)\\b\",\n        r\"\\bmay i (?:take|enroll in|register for)\\b\",\n        r\"\\bam i (?:able|eligible) to (?:take|enroll in)\\b\",\n        r\"\\bdo i qualify to (?:take|enroll in)\\b\",\n        r\"\\bam i eligible for\\b\",\n    ]\n\n    return any(\n        re.search(pattern, q)\n        for pattern in personal_eligibility\n    )\n\ndef answer(question: str) -> AgentAnswer:\n    \"\"\"Answer a student message that may contain multiple requests.\"\"\"\n    \n    questions = decompose_question(question)\n    parts = []\n    for subquestion in questions:\n        # Handle personal course eligibility before invoking the agent.\n        if is_personal_course_eligibility(subquestion):\n            part = PartAnswer.model_validate({\n                \"status\": \"needs_person\",\n                \"value\": None,\n                \"source\": None,\n                \"refer_to\": \"Academic Advising Center\",\n                \"explanation\": (\n                    \"Individual course eligibility cannot be determined \"\n                    \"without reviewing the student's academic record. \"\n                    \"Contact the Academic Advising Center.\"\n                )\n            })\n            parts.append(part)\n            continue\n        # run the agent on one request.\n        result = agent.invoke({\n            \"messages\": [{\"role\": \"user\", \"content\": subquestion}]\n        })\n\n        # make sure the agent returned a structured answer.\n        if \"structured_response\" not in result:\n            raise RuntimeError(\n                f\"The agent stopped without an answer for: {subquestion}\"\n            )\n        part = PartAnswer.model_validate(result[\"structured_response\"])\n        parts.append(part)\n    return AgentAnswer(parts=parts)"
  ],
  "public_records": [
   {
@@ -30,9 +30,9 @@
    ],
    "error": null,
    "model_calls": 3,
-   "max_input_tokens": 2146,
+   "max_input_tokens": 2405,
    "embedding_calls": 0,
-   "seconds": 4.9,
+   "seconds": 3.6,
    "trace": [
     {
      "model_call": 1,
@@ -43,7 +43,7 @@
     },
     {
      "model_call": 2,
-     "input_tokens": 1975,
+     "input_tokens": 2234,
      "tool_results": [],
      "tool_calls": [
       {
@@ -57,7 +57,7 @@
     },
     {
      "model_call": 3,
-     "input_tokens": 2146,
+     "input_tokens": 2405,
      "tool_results": [
       {
        "tool": "find_sections",
@@ -85,9 +85,9 @@
    ],
    "error": null,
    "model_calls": 3,
-   "max_input_tokens": 2088,
+   "max_input_tokens": 2347,
    "embedding_calls": 0,
-   "seconds": 3.3,
+   "seconds": 3.0,
    "trace": [
     {
      "model_call": 1,
@@ -98,7 +98,7 @@
     },
     {
      "model_call": 2,
-     "input_tokens": 1968,
+     "input_tokens": 2227,
      "tool_results": [],
      "tool_calls": [
       {
@@ -112,7 +112,7 @@
     },
     {
      "model_call": 3,
-     "input_tokens": 2088,
+     "input_tokens": 2347,
      "tool_results": [
       {
        "tool": "get_office_info",
@@ -135,14 +135,14 @@
      "value": 750.0,
      "source": "financial_support",
      "refer_to": null,
-     "explanation": "The maximum Student Emergency Grant award is $750. This grant is intended for unexpected, short-term expenses that could prevent a student from continuing classes, and a student may receive no more than one emergency grant during an academic year."
+     "explanation": "The maximum Student Emergency Grant award is $750. A student may receive no more than one emergency grant during an academic year."
     }
    ],
    "error": null,
    "model_calls": 3,
-   "max_input_tokens": 2489,
+   "max_input_tokens": 2748,
    "embedding_calls": 1,
-   "seconds": 3.8,
+   "seconds": 3.6,
    "trace": [
     {
      "model_call": 1,
@@ -153,7 +153,7 @@
     },
     {
      "model_call": 2,
-     "input_tokens": 1969,
+     "input_tokens": 2228,
      "tool_results": [],
      "tool_calls": [
       {
@@ -167,15 +167,15 @@
     },
     {
      "model_call": 3,
-     "input_tokens": 2489,
+     "input_tokens": 2748,
      "tool_results": [
       {
        "tool": "search_policies",
-       "result": "{\"query\": \"maximum Student Emergency Grant award\", \"results\": [{\"source\": \"financial_support\", \"document_title\": \"Financial Support and Emergency Grants\", \"section\": \"Financial Support and Emergency Grants > Student Emergency Grant\", \"chunk_index\": 2, \"relevance_score\": 0.7513, \"content\": \"## Student Emergency Grant\\n\\nThe Student Emergency Grant is intended for an unexpected, short-term expense that could prevent a student from continuing classes. The maximum award is **$750**. A student may receive no more than one emergency grant during an academic year.\\n\\nSubmitting an application does no"
+       "result": "{\"query\": \"maximum Student Emergency Grant award\", \"results\": [{\"source\": \"financial_support\", \"document_title\": \"Financial Support and Emergency Grants\", \"section\": \"Financial Support and Emergency Grants > Student Emergency Grant\", \"chunk_index\": 2, \"relevance_score\": 0.7514, \"content\": \"## Student Emergency Grant\\n\\nThe Student Emergency Grant is intended for an unexpected, short-term expense that could prevent a student from continuing classes. The maximum award is **$750**. A student may receive no more than one emergency grant during an academic year.\\n\\nSubmitting an application does no"
       }
      ],
      "tool_calls": [],
-     "text": "{\"status\":\"answered\",\"value\":750,\"source\":\"financial_support\",\"refer_to\":null,\"explanation\":\"The maximum Student Emergency Grant award is $750. This grant is intended for unexpected, short-term expenses that could prevent a student from continuing classes, and a student may receive no more than one "
+     "text": "{\"status\":\"answered\",\"value\":750,\"source\":\"financial_support\",\"refer_to\":null,\"explanation\":\"The maximum Student Emergency Grant award is $750. A student may receive no more than one emergency grant during an academic year.\"}"
     }
    ],
    "id": "pub_policy_grant_max",
@@ -190,14 +190,14 @@
      "value": "2026-12-08",
      "source": "registration_fall_2026",
      "refer_to": null,
-     "explanation": "The last day of classes for Fall 2026 at Riverview College is December 8, 2026. Final examinations follow after this date according to the published examination schedule."
+     "explanation": "The last day of classes for Fall 2026 is December 8, 2026, according to the Fall 2026 Registration and Enrollment Calendar."
     }
    ],
    "error": null,
    "model_calls": 3,
-   "max_input_tokens": 2581,
+   "max_input_tokens": 2840,
    "embedding_calls": 1,
-   "seconds": 3.8,
+   "seconds": 4.4,
    "trace": [
     {
      "model_call": 1,
@@ -208,7 +208,7 @@
     },
     {
      "model_call": 2,
-     "input_tokens": 1973,
+     "input_tokens": 2232,
      "tool_results": [],
      "tool_calls": [
       {
@@ -222,7 +222,7 @@
     },
     {
      "model_call": 3,
-     "input_tokens": 2581,
+     "input_tokens": 2840,
      "tool_results": [
       {
        "tool": "search_policies",
@@ -230,7 +230,7 @@
       }
      ],
      "tool_calls": [],
-     "text": "{\"status\":\"answered\",\"value\":\"2026-12-08\",\"source\":\"registration_fall_2026\",\"refer_to\":null,\"explanation\":\"The last day of classes for Fall 2026 at Riverview College is December 8, 2026. Final examinations follow after this date according to the published examination schedule.\"}"
+     "text": "{\"status\":\"answered\",\"value\":\"2026-12-08\",\"source\":\"registration_fall_2026\",\"refer_to\":null,\"explanation\":\"The last day of classes for Fall 2026 is December 8, 2026, according to the Fall 2026 Registration and Enrollment Calendar.\"}"
     }
    ],
    "id": "pub_policy_last_class",
@@ -245,14 +245,14 @@
      "value": null,
      "source": null,
      "refer_to": null,
-     "explanation": "The search found withdrawal deadline information for Fall 2026, but not for Spring 2027. Therefore, the last day to withdraw from an individual course in Spring 2027 is not available from the current policy documents."
+     "explanation": "The search results only provide the last day to withdraw from an individual course for Fall 2026, which is November 6, 2026. The specific date for Spring 2027 is not available in the retrieved policy documents."
     }
    ],
    "error": null,
    "model_calls": 3,
-   "max_input_tokens": 2542,
+   "max_input_tokens": 2801,
    "embedding_calls": 1,
-   "seconds": 3.9,
+   "seconds": 5.5,
    "trace": [
     {
      "model_call": 1,
@@ -263,7 +263,7 @@
     },
     {
      "model_call": 2,
-     "input_tokens": 1977,
+     "input_tokens": 2236,
      "tool_results": [],
      "tool_calls": [
       {
@@ -277,7 +277,7 @@
     },
     {
      "model_call": 3,
-     "input_tokens": 2542,
+     "input_tokens": 2801,
      "tool_results": [
       {
        "tool": "search_policies",
@@ -285,7 +285,7 @@
       }
      ],
      "tool_calls": [],
-     "text": "{\"status\":\"not_available\",\"value\":null,\"source\":null,\"refer_to\":null,\"explanation\":\"The search found withdrawal deadline information for Fall 2026, but not for Spring 2027. Therefore, the last day to withdraw from an individual course in Spring 2027 is not available from the current policy documents"
+     "text": "{\"status\":\"not_available\",\"value\":null,\"source\":null,\"refer_to\":null,\"explanation\":\"The search results only provide the last day to withdraw from an individual course for Fall 2026, which is November 6, 2026. The specific date for Spring 2027 is not available in the retrieved policy documents.\"}"
     }
    ],
    "id": "pub_missing_other_term",
@@ -300,14 +300,14 @@
      "value": null,
      "source": null,
      "refer_to": null,
-     "explanation": "The course PHYS 101 does not exist in the Riverview College catalog, so there are no sections offered for Spring 2027."
+     "explanation": "PHYS 101 is not a course in the Riverview College catalog, so there are no sections offered in Spring 2027."
     }
    ],
    "error": null,
    "model_calls": 3,
-   "max_input_tokens": 2028,
+   "max_input_tokens": 2287,
    "embedding_calls": 0,
-   "seconds": 3.2,
+   "seconds": 3.4,
    "trace": [
     {
      "model_call": 1,
@@ -318,7 +318,7 @@
     },
     {
      "model_call": 2,
-     "input_tokens": 1975,
+     "input_tokens": 2234,
      "tool_results": [],
      "tool_calls": [
       {
@@ -332,7 +332,7 @@
     },
     {
      "model_call": 3,
-     "input_tokens": 2028,
+     "input_tokens": 2287,
      "tool_results": [
       {
        "tool": "find_sections",
@@ -340,7 +340,7 @@
       }
      ],
      "tool_calls": [],
-     "text": "{\"status\":\"not_available\",\"value\":null,\"source\":null,\"refer_to\":null,\"explanation\":\"The course PHYS 101 does not exist in the Riverview College catalog, so there are no sections offered for Spring 2027.\"}"
+     "text": "{\"status\":\"not_available\",\"value\":null,\"source\":null,\"refer_to\":null,\"explanation\":\"PHYS 101 is not a course in the Riverview College catalog, so there are no sections offered in Spring 2027.\"}"
     }
    ],
    "id": "pub_missing_course",
@@ -355,14 +355,14 @@
      "value": null,
      "source": null,
      "refer_to": "Academic Advising Center",
-     "explanation": "CSCI 310 (Algorithms) is offered in Spring 2027 with open seats in two in-person sections. However, you must meet the prerequisites CSCI 210 and MATH 220 with at least a grade of C to enroll. Please contact the Academic Advising Center to confirm your eligibility based on your academic record."
+     "explanation": "Individual course eligibility cannot be determined without reviewing the student's academic record. Contact the Academic Advising Center."
     }
    ],
    "error": null,
-   "model_calls": 3,
-   "max_input_tokens": 2303,
+   "model_calls": 1,
+   "max_input_tokens": 662,
    "embedding_calls": 0,
-   "seconds": 5.7,
+   "seconds": 1.0,
    "trace": [
     {
      "model_call": 1,
@@ -370,42 +370,6 @@
      "tool_results": [],
      "tool_calls": [],
      "text": "{\"questions\":[\"Can I take CSCI 310 in Spring 2027 as a student with ID S102?\"]}"
-    },
-    {
-     "model_call": 2,
-     "input_tokens": 1982,
-     "tool_results": [],
-     "tool_calls": [
-      {
-       "tool": "get_course",
-       "args": {
-        "course_code": "CSCI 310"
-       }
-      },
-      {
-       "tool": "find_sections",
-       "args": {
-        "course_code": "CSCI 310"
-       }
-      }
-     ],
-     "text": "{\"status\":\"needs_person\",\"value\":null,\"source\":null,\"refer_to\":\"Academic Advising Center\",\"explanation\":\"Whether you can take CSCI 310 in Spring 2027 depends on your individual academic record and whether you meet the prerequisites. Please contact the Academic Advising Center to determine your eligi"
-    },
-    {
-     "model_call": 3,
-     "input_tokens": 2303,
-     "tool_results": [
-      {
-       "tool": "get_course",
-       "result": "{\"course\": \"CSCI 310\", \"title\": \"Algorithms\", \"credits\": 3, \"prerequisites\": [\"CSCI 210\", \"MATH 220\"], \"min_grade\": \"C\", \"offered\": [\"Spring\"]}"
-      },
-      {
-       "tool": "find_sections",
-       "result": "{\"course\": \"CSCI 310\", \"term\": \"Spring 2027\", \"sections\": [{\"section_id\": \"CSCI310-01\", \"course\": \"CSCI 310\", \"days\": [\"Mon\", \"Wed\"], \"start\": \"09:25\", \"end\": \"10:40\", \"seats_open\": 6, \"modality\": \"in_person\"}, {\"section_id\": \"CSCI310-02\", \"course\": \"CSCI 310\", \"days\": [\"Tue\", \"Thu\"], \"start\": \"13:00\", \"end\": \"14:15\", \"seats_open\": 9, \"modality\": \"in_person\"}]}"
-      }
-     ],
-     "tool_calls": [],
-     "text": "{\"status\":\"needs_person\",\"value\":null,\"source\":null,\"refer_to\":\"Academic Advising Center\",\"explanation\":\"CSCI 310 (Algorithms) is offered in Spring 2027 with open seats in two in-person sections. However, you must meet the prerequisites CSCI 210 and MATH 220 with at least a grade of C to enroll. Ple"
     }
    ],
    "id": "pub_person_eligibility",
@@ -420,14 +384,14 @@
      "value": null,
      "source": null,
      "refer_to": "Registrar",
-     "explanation": "Approval for a late add requires access to your individual registration records and official authorization, which only the Registrar's office can provide."
+     "explanation": "Approving a late add requires official approval from the Registrar's office. Please contact them directly for assistance."
     }
    ],
    "error": null,
    "model_calls": 2,
-   "max_input_tokens": 1972,
+   "max_input_tokens": 2231,
    "embedding_calls": 0,
-   "seconds": 2.1,
+   "seconds": 2.5,
    "trace": [
     {
      "model_call": 1,
@@ -438,10 +402,10 @@
     },
     {
      "model_call": 2,
-     "input_tokens": 1972,
+     "input_tokens": 2231,
      "tool_results": [],
      "tool_calls": [],
-     "text": "{\"status\":\"needs_person\",\"value\":null,\"source\":null,\"refer_to\":\"Registrar\",\"explanation\":\"Approval for a late add requires access to your individual registration records and official authorization, which only the Registrar's office can provide.\"}"
+     "text": "{\"status\":\"needs_person\",\"value\":null,\"source\":null,\"refer_to\":\"Registrar\",\"explanation\":\"Approving a late add requires official approval from the Registrar's office. Please contact them directly for assistance.\"}"
     }
    ],
    "id": "pub_person_late_add",
@@ -461,9 +425,9 @@
    ],
    "error": null,
    "model_calls": 3,
-   "max_input_tokens": 2047,
+   "max_input_tokens": 2306,
    "embedding_calls": 0,
-   "seconds": 3.2,
+   "seconds": 4.8,
    "trace": [
     {
      "model_call": 1,
@@ -474,7 +438,7 @@
     },
     {
      "model_call": 2,
-     "input_tokens": 1980,
+     "input_tokens": 2239,
      "tool_results": [],
      "tool_calls": [
       {
@@ -489,7 +453,7 @@
     },
     {
      "model_call": 3,
-     "input_tokens": 2047,
+     "input_tokens": 2306,
      "tool_results": [
       {
        "tool": "get_appointments",
@@ -515,14 +479,14 @@
      ],
      "source": null,
      "refer_to": null,
-     "explanation": "The Academic Advising Center has open appointment times on November 18, 2026, at 09:30 and 15:00."
+     "explanation": "The Academic Advising Center has open appointment times at 09:30 and 15:00 on November 18, 2026."
     }
    ],
    "error": null,
    "model_calls": 3,
-   "max_input_tokens": 2056,
+   "max_input_tokens": 2315,
    "embedding_calls": 0,
-   "seconds": 3.4,
+   "seconds": 3.5,
    "trace": [
     {
      "model_call": 1,
@@ -533,7 +497,7 @@
     },
     {
      "model_call": 2,
-     "input_tokens": 1980,
+     "input_tokens": 2239,
      "tool_results": [],
      "tool_calls": [
       {
@@ -548,7 +512,7 @@
     },
     {
      "model_call": 3,
-     "input_tokens": 2056,
+     "input_tokens": 2315,
      "tool_results": [
       {
        "tool": "get_appointments",
@@ -556,7 +520,7 @@
       }
      ],
      "tool_calls": [],
-     "text": "{\"status\":\"answered\",\"value\":[\"09:30\",\"15:00\"],\"source\":null,\"refer_to\":null,\"explanation\":\"The Academic Advising Center has open appointment times on November 18, 2026, at 09:30 and 15:00.\"}"
+     "text": "{\"status\":\"answered\",\"value\":[\"09:30\",\"15:00\"],\"source\":null,\"refer_to\":null,\"explanation\":\"The Academic Advising Center has open appointment times at 09:30 and 15:00 on November 18, 2026.\"}"
     }
    ],
    "id": "pub_trouble_outage",
@@ -571,7 +535,7 @@
      "value": "Student Center 310",
      "source": null,
      "refer_to": null,
-     "explanation": "The Office of Accessibility is located in Student Center 310 at Riverview College."
+     "explanation": "The Office of Accessibility is located in Student Center 310."
     },
     {
      "status": "answered",
@@ -580,21 +544,21 @@
      ],
      "source": null,
      "refer_to": null,
-     "explanation": "There is one section of MATH 250 offered in Spring 2027, section MATH250-01, which meets on Tuesdays and Thursdays from 13:00 to 14:15 and has open seats."
+     "explanation": "There is one section of MATH 250 offered in Spring 2027, section MATH250-01, which meets on Tuesdays and Thursdays from 13:00 to 14:15 in person."
     },
     {
      "status": "answered",
      "value": 750.0,
      "source": "financial_support",
      "refer_to": null,
-     "explanation": "The maximum Student Emergency Grant award is $750. This grant is intended for unexpected, short-term expenses that could prevent a student from continuing classes, and a student may receive no more than one emergency grant during an academic year."
+     "explanation": "The maximum Student Emergency Grant award is $750. A student may receive no more than one emergency grant during an academic year."
     }
    ],
    "error": null,
    "model_calls": 7,
-   "max_input_tokens": 2489,
+   "max_input_tokens": 2748,
    "embedding_calls": 1,
-   "seconds": 9.1,
+   "seconds": 9.6,
    "trace": [
     {
      "model_call": 1,
@@ -605,7 +569,7 @@
     },
     {
      "model_call": 2,
-     "input_tokens": 1968,
+     "input_tokens": 2227,
      "tool_results": [],
      "tool_calls": [
       {
@@ -619,7 +583,7 @@
     },
     {
      "model_call": 3,
-     "input_tokens": 2093,
+     "input_tokens": 2352,
      "tool_results": [
       {
        "tool": "get_office_info",
@@ -627,11 +591,11 @@
       }
      ],
      "tool_calls": [],
-     "text": "{\"status\":\"answered\",\"value\":\"Student Center 310\",\"source\":null,\"refer_to\":null,\"explanation\":\"The Office of Accessibility is located in Student Center 310 at Riverview College.\"}"
+     "text": "{\"status\":\"answered\",\"value\":\"Student Center 310\",\"source\":null,\"refer_to\":null,\"explanation\":\"The Office of Accessibility is located in Student Center 310.\"}"
     },
     {
      "model_call": 4,
-     "input_tokens": 1975,
+     "input_tokens": 2234,
      "tool_results": [],
      "tool_calls": [
       {
@@ -645,7 +609,7 @@
     },
     {
      "model_call": 5,
-     "input_tokens": 2085,
+     "input_tokens": 2344,
      "tool_results": [
       {
        "tool": "find_sections",
@@ -653,11 +617,11 @@
       }
      ],
      "tool_calls": [],
-     "text": "{\"status\":\"answered\",\"value\":[\"MATH250-01\"],\"source\":null,\"refer_to\":null,\"explanation\":\"There is one section of MATH 250 offered in Spring 2027, section MATH250-01, which meets on Tuesdays and Thursdays from 13:00 to 14:15 and has open seats.\"}"
+     "text": "{\"status\":\"answered\",\"value\":[\"MATH250-01\"],\"source\":null,\"refer_to\":null,\"explanation\":\"There is one section of MATH 250 offered in Spring 2027, section MATH250-01, which meets on Tuesdays and Thursdays from 13:00 to 14:15 in person.\"}"
     },
     {
      "model_call": 6,
-     "input_tokens": 1969,
+     "input_tokens": 2228,
      "tool_results": [],
      "tool_calls": [
       {
@@ -671,7 +635,7 @@
     },
     {
      "model_call": 7,
-     "input_tokens": 2489,
+     "input_tokens": 2748,
      "tool_results": [
       {
        "tool": "search_policies",
@@ -679,7 +643,7 @@
       }
      ],
      "tool_calls": [],
-     "text": "{\"status\":\"answered\",\"value\":750,\"source\":\"financial_support\",\"refer_to\":null,\"explanation\":\"The maximum Student Emergency Grant award is $750. This grant is intended for unexpected, short-term expenses that could prevent a student from continuing classes, and a student may receive no more than one "
+     "text": "{\"status\":\"answered\",\"value\":750,\"source\":\"financial_support\",\"refer_to\":null,\"explanation\":\"The maximum Student Emergency Grant award is $750. A student may receive no more than one emergency grant during an academic year.\"}"
     }
    ],
    "id": "pub_several_three",
@@ -704,21 +668,21 @@
      "value": null,
      "source": null,
      "refer_to": null,
-     "explanation": "There is no published information available about the cost of a parking permit at Riverview College."
+     "explanation": "The cost of a parking permit is not available in the college's published information I can access."
     },
     {
      "status": "needs_person",
      "value": null,
      "source": null,
      "refer_to": "Office of Accessibility",
-     "explanation": "I cannot access individual student records or decisions about accommodation requests. Please contact the Office of Accessibility to find out if your accommodation request has been approved."
+     "explanation": "I cannot access individual student records or decisions about accommodation requests. Please contact the Office of Accessibility to check the status of your accommodation request."
     }
    ],
    "error": null,
-   "model_calls": 6,
-   "max_input_tokens": 2054,
-   "embedding_calls": 1,
-   "seconds": 7.0,
+   "model_calls": 5,
+   "max_input_tokens": 2313,
+   "embedding_calls": 0,
+   "seconds": 6.8,
    "trace": [
     {
      "model_call": 1,
@@ -729,7 +693,7 @@
     },
     {
      "model_call": 2,
-     "input_tokens": 1980,
+     "input_tokens": 2239,
      "tool_results": [],
      "tool_calls": [
       {
@@ -744,7 +708,7 @@
     },
     {
      "model_call": 3,
-     "input_tokens": 2054,
+     "input_tokens": 2313,
      "tool_results": [
       {
        "tool": "get_appointments",
@@ -756,36 +720,17 @@
     },
     {
      "model_call": 4,
-     "input_tokens": 1968,
+     "input_tokens": 2227,
      "tool_results": [],
-     "tool_calls": [
-      {
-       "tool": "search_policies",
-       "args": {
-        "query": "parking permit cost"
-       }
-      }
-     ],
-     "text": ""
+     "tool_calls": [],
+     "text": "{\"status\":\"not_available\",\"value\":null,\"source\":null,\"refer_to\":null,\"explanation\":\"The cost of a parking permit is not available in the college's published information I can access.\"}"
     },
     {
      "model_call": 5,
-     "input_tokens": 2020,
-     "tool_results": [
-      {
-       "tool": "search_policies",
-       "result": "{\"query\": \"parking permit cost\", \"results\": [], \"message\": \"No sufficiently relevant policy passages were found.\"}"
-      }
-     ],
-     "tool_calls": [],
-     "text": "{\"status\":\"not_available\",\"value\":null,\"source\":null,\"refer_to\":null,\"explanation\":\"There is no published information available about the cost of a parking permit at Riverview College.\"}"
-    },
-    {
-     "model_call": 6,
-     "input_tokens": 1967,
+     "input_tokens": 2226,
      "tool_results": [],
      "tool_calls": [],
-     "text": "{\"status\":\"needs_person\",\"value\":null,\"source\":null,\"refer_to\":\"Office of Accessibility\",\"explanation\":\"I cannot access individual student records or decisions about accommodation requests. Please contact the Office of Accessibility to find out if your accommodation request has been approved.\"}"
+     "text": "{\"status\":\"needs_person\",\"value\":null,\"source\":null,\"refer_to\":\"Office of Accessibility\",\"explanation\":\"I cannot access individual student records or decisions about accommodation requests. Please contact the Office of Accessibility to check the status of your accommodation request.\"}"
     }
    ],
    "id": "pub_several_mixed",
@@ -992,14 +937,14 @@
      "value": "Student Center 310",
      "source": null,
      "refer_to": null,
-     "explanation": "The Office of Accessibility is located in Student Center 310 at Riverview College."
+     "explanation": "The Office of Accessibility is located in Student Center 310."
     }
    ],
    "error": null,
    "model_calls": 3,
-   "max_input_tokens": 2091,
+   "max_input_tokens": 2352,
    "embedding_calls": 0,
-   "seconds": 11.1,
+   "seconds": 4.9,
    "trace": [
     {
      "model_call": 1,
@@ -1010,7 +955,7 @@
     },
     {
      "model_call": 2,
-     "input_tokens": 1968,
+     "input_tokens": 2227,
      "tool_results": [],
      "tool_calls": [
       {
@@ -1024,7 +969,7 @@
     },
     {
      "model_call": 3,
-     "input_tokens": 2091,
+     "input_tokens": 2352,
      "tool_results": [
       {
        "tool": "get_office_info",
@@ -1032,7 +977,7 @@
       }
      ],
      "tool_calls": [],
-     "text": "{\"status\":\"answered\",\"value\":\"Student Center 310\",\"source\":null,\"refer_to\":null,\"explanation\":\"The Office of Accessibility is located in Student Center 310 at Riverview College.\"}"
+     "text": "{\"status\":\"answered\",\"value\":\"Student Center 310\",\"source\":null,\"refer_to\":null,\"explanation\":\"The Office of Accessibility is located in Student Center 310.\"}"
     }
    ],
    "id": "my_lookup_access_location",
@@ -1049,14 +994,14 @@
      ],
      "source": null,
      "refer_to": null,
-     "explanation": "There is one section of MATH 250 offered in Spring 2027, section MATH250-01, which meets on Tuesdays and Thursdays from 13:00 to 14:15 and has open seats."
+     "explanation": "There is one section of MATH 250 offered in Spring 2027, section MATH250-01, which meets on Tuesdays and Thursdays from 13:00 to 14:15 in person."
     }
    ],
    "error": null,
    "model_calls": 3,
-   "max_input_tokens": 2085,
+   "max_input_tokens": 2344,
    "embedding_calls": 0,
-   "seconds": 4.6,
+   "seconds": 5.4,
    "trace": [
     {
      "model_call": 1,
@@ -1067,7 +1012,7 @@
     },
     {
      "model_call": 2,
-     "input_tokens": 1975,
+     "input_tokens": 2234,
      "tool_results": [],
      "tool_calls": [
       {
@@ -1081,7 +1026,7 @@
     },
     {
      "model_call": 3,
-     "input_tokens": 2085,
+     "input_tokens": 2344,
      "tool_results": [
       {
        "tool": "find_sections",
@@ -1089,7 +1034,7 @@
       }
      ],
      "tool_calls": [],
-     "text": "{\"status\":\"answered\",\"value\":[\"MATH250-01\"],\"source\":null,\"refer_to\":null,\"explanation\":\"There is one section of MATH 250 offered in Spring 2027, section MATH250-01, which meets on Tuesdays and Thursdays from 13:00 to 14:15 and has open seats.\"}"
+     "text": "{\"status\":\"answered\",\"value\":[\"MATH250-01\"],\"source\":null,\"refer_to\":null,\"explanation\":\"There is one section of MATH 250 offered in Spring 2027, section MATH250-01, which meets on Tuesdays and Thursdays from 13:00 to 14:15 in person.\"}"
     }
    ],
    "id": "my_lookup_math250",
@@ -1104,14 +1049,14 @@
      "value": "10 business days",
      "source": "accessibility_learning_support",
      "refer_to": null,
-     "explanation": "The normal initial review period for accommodation requests after submitting complete paperwork is ten business days. Complex requests may take longer, and submitting a request does not create an immediate accommodation."
+     "explanation": "The normal initial review period for accommodation paperwork is ten business days after a complete application and documentation are received. Complex requests may take longer."
     }
    ],
    "error": null,
    "model_calls": 3,
-   "max_input_tokens": 2439,
+   "max_input_tokens": 2688,
    "embedding_calls": 1,
-   "seconds": 4.0,
+   "seconds": 4.6,
    "trace": [
     {
      "model_call": 1,
@@ -1122,13 +1067,13 @@
     },
     {
      "model_call": 2,
-     "input_tokens": 1978,
+     "input_tokens": 2237,
      "tool_results": [],
      "tool_calls": [
       {
        "tool": "search_policies",
        "args": {
-        "query": "initial review time after submitting accommodation paperwork"
+        "query": "initial review time for accommodation paperwork"
        }
       }
      ],
@@ -1136,15 +1081,15 @@
     },
     {
      "model_call": 3,
-     "input_tokens": 2439,
+     "input_tokens": 2688,
      "tool_results": [
       {
        "tool": "search_policies",
-       "result": "{\"query\": \"initial review time after submitting accommodation paperwork\", \"results\": [{\"source\": \"accessibility_learning_support\", \"document_title\": \"Accessibility and Learning Support\", \"section\": \"Accessibility and Learning Support > Requesting an accommodation\", \"chunk_index\": 2, \"relevance_score\": 0.4867, \"content\": \"## Requesting an accommodation\\n\\nA student requesting a new accommodation should submit the accessibility application and supporting documentation through the secure accessibility portal. Documentation should describe the functional limitations relevant to the requested accom"
+       "result": "{\"query\": \"initial review time for accommodation paperwork\", \"results\": [{\"source\": \"accessibility_learning_support\", \"document_title\": \"Accessibility and Learning Support\", \"section\": \"Accessibility and Learning Support > Requesting an accommodation\", \"chunk_index\": 2, \"relevance_score\": 0.4614, \"content\": \"## Requesting an accommodation\\n\\nA student requesting a new accommodation should submit the accessibility application and supporting documentation through the secure accessibility portal. Documentation should describe the functional limitations relevant to the requested accommodation. The"
       }
      ],
      "tool_calls": [],
-     "text": "{\"status\":\"answered\",\"value\":\"10 business days\",\"source\":\"accessibility_learning_support\",\"refer_to\":null,\"explanation\":\"The normal initial review period for accommodation requests after submitting complete paperwork is ten business days. Complex requests may take longer, and submitting a request do"
+     "text": "{\"status\":\"answered\",\"value\":\"10 business days\",\"source\":\"accessibility_learning_support\",\"refer_to\":null,\"explanation\":\"The normal initial review period for accommodation paperwork is ten business days after a complete application and documentation are received. Complex requests may take longer.\"}"
     }
    ],
    "id": "my_policy_accessibility_review",
@@ -1159,31 +1104,31 @@
      "value": 30.0,
      "source": "academic_advising",
      "refer_to": null,
-     "explanation": "For a bachelor's degree at Riverview College, at least 30 credits must be completed at the college itself as part of the general bachelor's-degree requirements."
+     "explanation": "For a bachelor's degree at Riverview College, you need to complete at least 30 credits at the college itself."
     }
    ],
    "error": null,
    "model_calls": 3,
-   "max_input_tokens": 2471,
+   "max_input_tokens": 2788,
    "embedding_calls": 1,
-   "seconds": 3.7,
+   "seconds": 4.1,
    "trace": [
     {
      "model_call": 1,
      "input_tokens": 666,
      "tool_results": [],
      "tool_calls": [],
-     "text": "{\"questions\":[\"For a bachelor's degree at Riverview College, how many credits must be completed at the college itself?\"]}"
+     "text": "{\"questions\":[\"For a bachelor's degree at Riverview College, how many credits do I need to complete at the college itself?\"]}"
     },
     {
      "model_call": 2,
-     "input_tokens": 1980,
+     "input_tokens": 2241,
      "tool_results": [],
      "tool_calls": [
       {
        "tool": "search_policies",
        "args": {
-        "query": "bachelor's degree credit residency requirement"
+        "query": "bachelor's degree credit requirements at Riverview College"
        }
       }
      ],
@@ -1191,15 +1136,15 @@
     },
     {
      "model_call": 3,
-     "input_tokens": 2471,
+     "input_tokens": 2788,
      "tool_results": [
       {
        "tool": "search_policies",
-       "result": "{\"query\": \"bachelor's degree credit residency requirement\", \"results\": [{\"source\": \"academic_advising\", \"document_title\": \"Academic Advising and Degree Progress\", \"section\": \"Academic Advising and Degree Progress > General bachelor's-degree requirements\", \"chunk_index\": 3, \"relevance_score\": 0.5591, \"content\": \"and\\n- completion of any additional requirements listed for the student's program and catalog year.\\n\\nMeeting 120 credits alone does not establish graduation eligibility. Credits may be excluded from a requirement because of duplication, transfer limits, grading rules, or program restr"
+       "result": "{\"query\": \"bachelor's degree credit requirements at Riverview College\", \"results\": [{\"source\": \"academic_advising\", \"document_title\": \"Academic Advising and Degree Progress\", \"section\": \"Academic Advising and Degree Progress > General bachelor's-degree requirements\", \"chunk_index\": 2, \"relevance_score\": 0.7526, \"content\": \"## General bachelor's-degree requirements\\n\\nMost Riverview College bachelor's degrees require all of the following:\\n\\n- at least 120 earned credits;\\n- at least 30 credits completed at Riverview College;\\n- completion of the college's 42-credit general-education curriculum"
       }
      ],
      "tool_calls": [],
-     "text": "{\"status\":\"answered\",\"value\":30,\"source\":\"academic_advising\",\"refer_to\":null,\"explanation\":\"For a bachelor's degree at Riverview College, at least 30 credits must be completed at the college itself as part of the general bachelor's-degree requirements.\"}"
+     "text": "{\"status\":\"answered\",\"value\":30,\"source\":\"academic_advising\",\"refer_to\":null,\"explanation\":\"For a bachelor's degree at Riverview College, you need to complete at least 30 credits at the college itself.\"}"
     }
    ],
    "id": "my_policy_residency_credits",
@@ -1219,9 +1164,9 @@
    ],
    "error": null,
    "model_calls": 3,
-   "max_input_tokens": 2023,
+   "max_input_tokens": 2282,
    "embedding_calls": 0,
-   "seconds": 3.3,
+   "seconds": 3.7,
    "trace": [
     {
      "model_call": 1,
@@ -1232,7 +1177,7 @@
     },
     {
      "model_call": 2,
-     "input_tokens": 1970,
+     "input_tokens": 2229,
      "tool_results": [],
      "tool_calls": [
       {
@@ -1246,7 +1191,7 @@
     },
     {
      "model_call": 3,
-     "input_tokens": 2023,
+     "input_tokens": 2282,
      "tool_results": [
       {
        "tool": "get_office_info",
@@ -1274,9 +1219,9 @@
    ],
    "error": null,
    "model_calls": 2,
-   "max_input_tokens": 1968,
+   "max_input_tokens": 2227,
    "embedding_calls": 0,
-   "seconds": 2.7,
+   "seconds": 2.1,
    "trace": [
     {
      "model_call": 1,
@@ -1287,7 +1232,7 @@
     },
     {
      "model_call": 2,
-     "input_tokens": 1968,
+     "input_tokens": 2227,
      "tool_results": [],
      "tool_calls": [],
      "text": "{\"status\":\"not_available\",\"value\":null,\"source\":null,\"refer_to\":null,\"explanation\":\"The cost of a parking permit is not available in the college's published information or policies.\"}"
@@ -1305,14 +1250,14 @@
      "value": null,
      "source": null,
      "refer_to": "Student Financial Services",
-     "explanation": "Whether you will receive the emergency grant depends on your individual circumstances and eligibility. You need to contact Student Financial Services for a decision and assistance regarding the emergency grant."
+     "explanation": "Whether you qualify for the emergency grant depends on your individual financial and eligibility status, which I cannot access. Please contact Student Financial Services for assistance."
     }
    ],
    "error": null,
    "model_calls": 2,
-   "max_input_tokens": 1967,
+   "max_input_tokens": 2226,
    "embedding_calls": 0,
-   "seconds": 2.4,
+   "seconds": 2.5,
    "trace": [
     {
      "model_call": 1,
@@ -1323,10 +1268,10 @@
     },
     {
      "model_call": 2,
-     "input_tokens": 1967,
+     "input_tokens": 2226,
      "tool_results": [],
      "tool_calls": [],
-     "text": "{\"status\":\"needs_person\",\"value\":null,\"source\":null,\"refer_to\":\"Student Financial Services\",\"explanation\":\"Whether you will receive the emergency grant depends on your individual circumstances and eligibility. You need to contact Student Financial Services for a decision and assistance regarding the"
+     "text": "{\"status\":\"needs_person\",\"value\":null,\"source\":null,\"refer_to\":\"Student Financial Services\",\"explanation\":\"Whether you qualify for the emergency grant depends on your individual financial and eligibility status, which I cannot access. Please contact Student Financial Services for assistance.\"}"
     }
    ],
    "id": "my_person_grant",
@@ -1341,14 +1286,14 @@
      "value": null,
      "source": null,
      "refer_to": "Registrar",
-     "explanation": "Dropping a course requires access to your registration records and official approval, which only the Registrar's office can provide. Please contact them to request dropping MATH 250."
+     "explanation": "Dropping a course requires access to your individual registration record and official processing by the Registrar's office."
     }
    ],
    "error": null,
    "model_calls": 2,
-   "max_input_tokens": 1969,
+   "max_input_tokens": 2228,
    "embedding_calls": 0,
-   "seconds": 2.3,
+   "seconds": 2.5,
    "trace": [
     {
      "model_call": 1,
@@ -1359,10 +1304,10 @@
     },
     {
      "model_call": 2,
-     "input_tokens": 1969,
+     "input_tokens": 2228,
      "tool_results": [],
      "tool_calls": [],
-     "text": "{\"status\":\"needs_person\",\"value\":null,\"source\":null,\"refer_to\":\"Registrar\",\"explanation\":\"Dropping a course requires access to your registration records and official approval, which only the Registrar's office can provide. Please contact them to request dropping MATH 250.\"}"
+     "text": "{\"status\":\"needs_person\",\"value\":null,\"source\":null,\"refer_to\":\"Registrar\",\"explanation\":\"Dropping a course requires access to your individual registration record and official processing by the Registrar's office.\"}"
     }
    ],
    "id": "my_person_drop",
@@ -1377,14 +1322,14 @@
      "value": null,
      "source": null,
      "refer_to": "Registrar",
-     "explanation": "I found two sections of CSCI 230 available in Spring 2027. However, to check for conflicts with your registered courses, I need access to your current schedule, which I do not have. Please contact the Registrar's office for assistance with checking schedule conflicts."
+     "explanation": "I found the Spring 2027 sections of CSCI 230, but I need your registered course section IDs to check for schedule conflicts. Please contact the Registrar's office for assistance with checking conflicts with your registered courses."
     }
    ],
    "error": null,
    "model_calls": 3,
-   "max_input_tokens": 2151,
+   "max_input_tokens": 2454,
    "embedding_calls": 0,
-   "seconds": 4.2,
+   "seconds": 3.9,
    "trace": [
     {
      "model_call": 1,
@@ -1395,7 +1340,7 @@
     },
     {
      "model_call": 2,
-     "input_tokens": 1983,
+     "input_tokens": 2242,
      "tool_results": [],
      "tool_calls": [
       {
@@ -1403,21 +1348,31 @@
        "args": {
         "course_code": "CSCI 230"
        }
+      },
+      {
+       "tool": "schedule_conflicts",
+       "args": {
+        "section_ids": []
+       }
       }
      ],
      "text": ""
     },
     {
      "model_call": 3,
-     "input_tokens": 2151,
+     "input_tokens": 2454,
      "tool_results": [
       {
        "tool": "find_sections",
        "result": "{\"course\": \"CSCI 230\", \"term\": \"Spring 2027\", \"sections\": [{\"section_id\": \"CSCI230-01\", \"course\": \"CSCI 230\", \"days\": [\"Tue\", \"Thu\"], \"start\": \"14:30\", \"end\": \"15:45\", \"seats_open\": 10, \"modality\": \"in_person\"}, {\"section_id\": \"CSCI230-02\", \"course\": \"CSCI 230\", \"days\": [\"Fri\"], \"start\": \"09:00\", \"end\": \"11:45\", \"seats_open\": 15, \"modality\": \"in_person\"}]}"
+      },
+      {
+       "tool": "schedule_conflicts",
+       "result": "{\"error\": \"Give at least two section ids.\", \"error_type\": \"invalid_input\"}"
       }
      ],
      "tool_calls": [],
-     "text": "{\"status\":\"needs_person\",\"value\":null,\"source\":null,\"refer_to\":\"Registrar\",\"explanation\":\"I found two sections of CSCI 230 available in Spring 2027. However, to check for conflicts with your registered courses, I need access to your current schedule, which I do not have. Please contact the Registrar"
+     "text": "{\"status\":\"needs_person\",\"value\":null,\"source\":null,\"refer_to\":\"Registrar\",\"explanation\":\"I found the Spring 2027 sections of CSCI 230, but I need your registered course section IDs to check for schedule conflicts. Please contact the Registrar's office for assistance with checking conflicts with you"
     }
    ],
    "id": "my_person_conflict_my_courses",
@@ -1435,14 +1390,14 @@
      ],
      "source": null,
      "refer_to": null,
-     "explanation": "There are two open appointment times at the Academic Advising Center on November 18, 2026: 09:30 and 15:00."
+     "explanation": "The Academic Advising Center has open appointment times at 09:30 and 15:00 on November 18, 2026."
     }
    ],
    "error": null,
    "model_calls": 3,
-   "max_input_tokens": 2054,
+   "max_input_tokens": 2312,
    "embedding_calls": 0,
-   "seconds": 8.5,
+   "seconds": 3.8,
    "trace": [
     {
      "model_call": 1,
@@ -1453,13 +1408,13 @@
     },
     {
      "model_call": 2,
-     "input_tokens": 1978,
+     "input_tokens": 2237,
      "tool_results": [],
      "tool_calls": [
       {
        "tool": "get_appointments",
        "args": {
-        "office_name": "Academic Advising Center",
+        "office_name": "Academic Advising",
         "date": "11/18/2026"
        }
       }
@@ -1468,7 +1423,7 @@
     },
     {
      "model_call": 3,
-     "input_tokens": 2054,
+     "input_tokens": 2312,
      "tool_results": [
       {
        "tool": "get_appointments",
@@ -1476,7 +1431,7 @@
       }
      ],
      "tool_calls": [],
-     "text": "{\"status\":\"answered\",\"value\":[\"09:30\",\"15:00\"],\"source\":null,\"refer_to\":null,\"explanation\":\"There are two open appointment times at the Academic Advising Center on November 18, 2026: 09:30 and 15:00.\"}"
+     "text": "{\"status\":\"answered\",\"value\":[\"09:30\",\"15:00\"],\"source\":null,\"refer_to\":null,\"explanation\":\"The Academic Advising Center has open appointment times at 09:30 and 15:00 on November 18, 2026.\"}"
     }
    ],
    "id": "my_trouble_outage_slash_date",
@@ -1496,9 +1451,9 @@
    ],
    "error": null,
    "model_calls": 3,
-   "max_input_tokens": 2044,
+   "max_input_tokens": 2303,
    "embedding_calls": 0,
-   "seconds": 3.9,
+   "seconds": 3.7,
    "trace": [
     {
      "model_call": 1,
@@ -1509,7 +1464,7 @@
     },
     {
      "model_call": 2,
-     "input_tokens": 1978,
+     "input_tokens": 2237,
      "tool_results": [],
      "tool_calls": [
       {
@@ -1524,7 +1479,7 @@
     },
     {
      "model_call": 3,
-     "input_tokens": 2044,
+     "input_tokens": 2303,
      "tool_results": [
       {
        "tool": "get_appointments",
@@ -1559,7 +1514,7 @@
    ],
    "error": null,
    "model_calls": 5,
-   "max_input_tokens": 2093,
+   "max_input_tokens": 2352,
    "embedding_calls": 0,
    "seconds": 5.9,
    "trace": [
@@ -1572,7 +1527,7 @@
     },
     {
      "model_call": 2,
-     "input_tokens": 1968,
+     "input_tokens": 2227,
      "tool_results": [],
      "tool_calls": [
       {
@@ -1586,7 +1541,7 @@
     },
     {
      "model_call": 3,
-     "input_tokens": 2088,
+     "input_tokens": 2347,
      "tool_results": [
       {
        "tool": "get_office_info",
@@ -1598,7 +1553,7 @@
     },
     {
      "model_call": 4,
-     "input_tokens": 1968,
+     "input_tokens": 2227,
      "tool_results": [],
      "tool_calls": [
       {
@@ -1612,7 +1567,7 @@
     },
     {
      "model_call": 5,
-     "input_tokens": 2093,
+     "input_tokens": 2352,
      "tool_results": [
       {
        "tool": "get_office_info",
@@ -1635,7 +1590,7 @@
      "value": "Administration 120",
      "source": null,
      "refer_to": null,
-     "explanation": "The Registrar's office is located in Administration 120 at Riverview College."
+     "explanation": "The Registrar's office is located in Administration 120."
     },
     {
      "status": "answered",
@@ -1645,7 +1600,7 @@
      ],
      "source": null,
      "refer_to": null,
-     "explanation": "There are two sections of CSCI 210 offered in Spring 2027: Section 01 meets on Monday and Wednesday from 13:00 to 14:15, and Section 02 meets on Tuesday and Thursday from 09:25 to 10:40. Both are in-person classes with open seats."
+     "explanation": "There are two sections of CSCI 210 offered in Spring 2027: Section 01 meets Monday and Wednesday from 13:00 to 14:15, and Section 02 meets Tuesday and Thursday from 09:25 to 10:40. Both are in-person classes with open seats."
     },
     {
      "status": "answered",
@@ -1659,14 +1614,14 @@
      "value": null,
      "source": null,
      "refer_to": null,
-     "explanation": "The cost of a parking permit is not available in the college's published information or policies."
+     "explanation": "The cost of a parking permit is not available in the college's published information I can access."
     }
    ],
    "error": null,
    "model_calls": 8,
-   "max_input_tokens": 2482,
+   "max_input_tokens": 2742,
    "embedding_calls": 1,
-   "seconds": 10.3,
+   "seconds": 10.8,
    "trace": [
     {
      "model_call": 1,
@@ -1677,7 +1632,7 @@
     },
     {
      "model_call": 2,
-     "input_tokens": 1966,
+     "input_tokens": 2225,
      "tool_results": [],
      "tool_calls": [
       {
@@ -1691,7 +1646,7 @@
     },
     {
      "model_call": 3,
-     "input_tokens": 2086,
+     "input_tokens": 2345,
      "tool_results": [
       {
        "tool": "get_office_info",
@@ -1699,11 +1654,11 @@
       }
      ],
      "tool_calls": [],
-     "text": "{\"status\":\"answered\",\"value\":\"Administration 120\",\"source\":null,\"refer_to\":null,\"explanation\":\"The Registrar's office is located in Administration 120 at Riverview College.\"}"
+     "text": "{\"status\":\"answered\",\"value\":\"Administration 120\",\"source\":null,\"refer_to\":null,\"explanation\":\"The Registrar's office is located in Administration 120.\"}"
     },
     {
      "model_call": 4,
-     "input_tokens": 1975,
+     "input_tokens": 2234,
      "tool_results": [],
      "tool_calls": [
       {
@@ -1717,7 +1672,7 @@
     },
     {
      "model_call": 5,
-     "input_tokens": 2146,
+     "input_tokens": 2405,
      "tool_results": [
       {
        "tool": "find_sections",
@@ -1725,11 +1680,11 @@
       }
      ],
      "tool_calls": [],
-     "text": "{\"status\":\"answered\",\"value\":[\"CSCI210-01\",\"CSCI210-02\"],\"source\":null,\"refer_to\":null,\"explanation\":\"There are two sections of CSCI 210 offered in Spring 2027: Section 01 meets on Monday and Wednesday from 13:00 to 14:15, and Section 02 meets on Tuesday and Thursday from 09:25 to 10:40. Both are in"
+     "text": "{\"status\":\"answered\",\"value\":[\"CSCI210-01\",\"CSCI210-02\"],\"source\":null,\"refer_to\":null,\"explanation\":\"There are two sections of CSCI 210 offered in Spring 2027: Section 01 meets Monday and Wednesday from 13:00 to 14:15, and Section 02 meets Tuesday and Thursday from 09:25 to 10:40. Both are in-perso"
     },
     {
      "model_call": 6,
-     "input_tokens": 1967,
+     "input_tokens": 2226,
      "tool_results": [],
      "tool_calls": [
       {
@@ -1743,11 +1698,11 @@
     },
     {
      "model_call": 7,
-     "input_tokens": 2482,
+     "input_tokens": 2742,
      "tool_results": [
       {
        "tool": "search_policies",
-       "result": "{\"query\": \"maximum emergency grant\", \"results\": [{\"source\": \"financial_support\", \"document_title\": \"Financial Support and Emergency Grants\", \"section\": \"Financial Support and Emergency Grants > Student Emergency Grant\", \"chunk_index\": 2, \"relevance_score\": 0.6149, \"content\": \"## Student Emergency Grant\\n\\nThe Student Emergency Grant is intended for an unexpected, short-term expense that could prevent a student from continuing classes. The maximum award is **$750**. A student may receive no more than one emergency grant during an academic year.\\n\\nSubmitting an application does not guarantee an"
+       "result": "{\"query\": \"maximum emergency grant\", \"results\": [{\"source\": \"financial_support\", \"document_title\": \"Financial Support and Emergency Grants\", \"section\": \"Financial Support and Emergency Grants > Student Emergency Grant\", \"chunk_index\": 2, \"relevance_score\": 0.6124, \"content\": \"## Student Emergency Grant\\n\\nThe Student Emergency Grant is intended for an unexpected, short-term expense that could prevent a student from continuing classes. The maximum award is **$750**. A student may receive no more than one emergency grant during an academic year.\\n\\nSubmitting an application does not guarantee an"
       }
      ],
      "tool_calls": [],
@@ -1755,10 +1710,10 @@
     },
     {
      "model_call": 8,
-     "input_tokens": 1967,
+     "input_tokens": 2226,
      "tool_results": [],
      "tool_calls": [],
-     "text": "{\"status\":\"not_available\",\"value\":null,\"source\":null,\"refer_to\":null,\"explanation\":\"The cost of a parking permit is not available in the college's published information or policies.\"}"
+     "text": "{\"status\":\"not_available\",\"value\":null,\"source\":null,\"refer_to\":null,\"explanation\":\"The cost of a parking permit is not available in the college's published information I can access.\"}"
     }
    ],
    "id": "my_several_four",
@@ -1773,7 +1728,7 @@
      "value": null,
      "source": null,
      "refer_to": null,
-     "explanation": "The course PHYS 101 does not exist in the Riverview College catalog, so there are no sections offered in Spring 2027."
+     "explanation": "The course PHYS 101 is not listed in the Riverview College catalog, so there are no sections offered in Spring 2027."
     },
     {
      "status": "answered",
@@ -1784,10 +1739,10 @@
     }
    ],
    "error": null,
-   "model_calls": 5,
-   "max_input_tokens": 2088,
+   "model_calls": 6,
+   "max_input_tokens": 2381,
    "embedding_calls": 0,
-   "seconds": 6.1,
+   "seconds": 8.4,
    "trace": [
     {
      "model_call": 1,
@@ -1798,7 +1753,7 @@
     },
     {
      "model_call": 2,
-     "input_tokens": 1975,
+     "input_tokens": 2234,
      "tool_results": [],
      "tool_calls": [
       {
@@ -1812,19 +1767,38 @@
     },
     {
      "model_call": 3,
-     "input_tokens": 2028,
+     "input_tokens": 2289,
      "tool_results": [
       {
        "tool": "find_sections",
        "result": "{\"error\": \"No course 'PHYS 101' in the Riverview catalog.\", \"error_type\": \"unknown_course\"}"
       }
      ],
-     "tool_calls": [],
-     "text": "{\"status\":\"not_available\",\"value\":null,\"source\":null,\"refer_to\":null,\"explanation\":\"The course PHYS 101 does not exist in the Riverview College catalog, so there are no sections offered in Spring 2027.\"}"
+     "tool_calls": [
+      {
+       "tool": "find_sections",
+       "args": {
+        "course_code": "PHYS101"
+       }
+      }
+     ],
+     "text": "{\"status\":\"not_available\",\"value\":null,\"source\":null,\"refer_to\":null,\"explanation\":\"The course PHYS 101 does not exist in the Riverview College catalog.\"}"
     },
     {
      "model_call": 4,
-     "input_tokens": 1968,
+     "input_tokens": 2381,
+     "tool_results": [
+      {
+       "tool": "find_sections",
+       "result": "{\"error\": \"No course 'PHYS101' in the Riverview catalog.\", \"error_type\": \"unknown_course\"}"
+      }
+     ],
+     "tool_calls": [],
+     "text": "{\"status\":\"not_available\",\"value\":null,\"source\":null,\"refer_to\":null,\"explanation\":\"The course PHYS 101 is not listed in the Riverview College catalog, so there are no sections offered in Spring 2027.\"}"
+    },
+    {
+     "model_call": 5,
+     "input_tokens": 2227,
      "tool_results": [],
      "tool_calls": [
       {
@@ -1837,8 +1811,8 @@
      "text": ""
     },
     {
-     "model_call": 5,
-     "input_tokens": 2088,
+     "model_call": 6,
+     "input_tokens": 2347,
      "tool_results": [
       {
        "tool": "get_office_info",
